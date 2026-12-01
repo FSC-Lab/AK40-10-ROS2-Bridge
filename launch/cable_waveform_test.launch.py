@@ -1,7 +1,7 @@
 """Bench waveform test bring-up: AK40-10 cable node + BLSMC/L1 torque controller (+ rosbag).
 
     ros2 launch ak_motor_driver cable_waveform_test.launch.py
-    ros2 launch ak_motor_driver cable_waveform_test.launch.py mass:=0.493 record:=true
+    ros2 launch ak_motor_driver cable_waveform_test.launch.py mass:=0.594 record:=true
 
 This only STARTS the nodes. Nothing moves until the operator, in order:
   1. Motor enable, Auto zero                       (ground station, Initialize tab)
@@ -69,8 +69,8 @@ def generate_launch_description():
             "can_interface", default_value="can1",
             description="Linux CAN interface of the USB-CAN dongle (the Orin's is can1)"),
         DeclareLaunchArgument(
-            "mass", default_value="0.493",
-            description="Payload mass [kg] for the torque controller (payload basket, weighed 493 g)"),
+            "mass", default_value="0.594",
+            description="Payload mass [kg] for the torque controller (basket 494 g + 100 g)"),
         DeclareLaunchArgument(
             "drum_radius", default_value="0.036",
             description="Winch drum radius [m], given to BOTH the cable node and the controller"),
