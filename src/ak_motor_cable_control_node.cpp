@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
@@ -59,6 +60,9 @@ class AkMotorCableControlNode : public rclcpp::Node {
     declare_parameter("torque_limit_upper",  1.5);   // N.m
     declare_parameter("torque_limit_lower", -1.5);   // N.m
     declare_parameter("ext_cmd_timeout_ms", 100.0);  // RUNNING without ~/ext_torque_cmd -> STANDBY
+    // MIT torque units per true N.m (motor-side correction): sent torque_ff = N.m * torque_scale,
+    // reported torque / torque_scale = N.m. 1.0 = trust the motor (the simulated drum is ideal).
+    declare_parameter("torque_scale", 1.0);
     declare_parameter("drum_radius", 0.0175);         // m
     declare_parameter("homing_speed", 1.0);           // rad/s, retract
     declare_parameter("homing_kd", 0.175);            // N.m.s/rad; stall torque cap = kd * speed
@@ -86,6 +90,11 @@ class AkMotorCableControlNode : public rclcpp::Node {
     torque_limit_upper_ = get_parameter("torque_limit_upper").as_double();
     torque_limit_lower_ = get_parameter("torque_limit_lower").as_double();
     ext_cmd_timeout_ms_ = get_parameter("ext_cmd_timeout_ms").as_double();
+    torque_scale_       = get_parameter("torque_scale").as_double();
+    if (!(torque_scale_ >= 0.2 && torque_scale_ <= 5.0)) {
+      RCLCPP_ERROR(get_logger(), "torque_scale %.3f outside [0.2, 5.0]: refusing to start", torque_scale_);
+      throw std::invalid_argument("torque_scale out of range");
+    }
     drum_radius_        = get_parameter("drum_radius").as_double();
     homing_speed_          = get_parameter("homing_speed").as_double();
     homing_kd_             = get_parameter("homing_kd").as_double();
@@ -96,12 +105,17 @@ class AkMotorCableControlNode : public rclcpp::Node {
     homing_max_travel_     = get_parameter("homing_max_travel").as_double();
     homing_backoff_        = get_parameter("homing_backoff").as_double();
     homing_timeout_s_      = get_parameter("homing_timeout_s").as_double();
-    if (homing_kd_ * homing_speed_ <= homing_contact_torque_) {
+    // kp / kd act inside the motor, in its own torque units: the true stall cap is kd * speed / torque_scale.
+    if (homing_cap() <= homing_contact_torque_) {
       RCLCPP_WARN(get_logger(),
-                  "homing_kd * homing_speed (%.3f N.m) <= homing_contact_torque (%.3f N.m): "
-                  "auto zero can never detect contact",
-                  homing_kd_ * homing_speed_, homing_contact_torque_);
+                  "homing stall cap homing_kd * homing_speed / torque_scale (%.3f N.m) <= "
+                  "homing_contact_torque (%.3f N.m): auto zero can never detect contact",
+                  homing_cap(), homing_contact_torque_);
     }
+    RCLCPP_INFO(get_logger(),
+                "torque_scale %.3f: 1 N.m = %.3f motor units (one motor unit gives %.2f N.m); "
+                "homing stall cap %.3f N.m",
+                torque_scale_, torque_scale_, 1.0 / torque_scale_, homing_cap());
 
     Ak40Limits limits;
     limits.p_min  = get_parameter("p_min").as_double();
@@ -193,9 +207,21 @@ class AkMotorCableControlNode : public rclcpp::Node {
         "~/ext_torque_enable", 10,
         [this](const std_msgs::msg::Bool::SharedPtr msg) {
           if (ext_mode_state_ == ExternalModeState::STANDBY && msg->data) {
+            // Bumpless start: until the first ~/ext_torque_cmd after this (commands in STANDBY
+            // are dropped), keep applying the torque the hold was applying, not 0 N.m with
+            // kp = kd = 0, which let a hanging payload free-fall for a frame (12-01: 993 g, 64 mm/s).
+            const bool fresh = has_meas_torque_ && (now() - last_meas_time_).nanoseconds() / 1e6 <= 100.0;
+            ext_torque_cmd_ = fresh ? std::clamp(last_meas_torque_, torque_limit_lower_, torque_limit_upper_)
+                                    : 0.0;
             ext_mode_state_    = ExternalModeState::RUNNING;
             last_ext_cmd_time_ = now();  // ext_cmd_timeout_ms grace starts at arming
-            RCLCPP_INFO(get_logger(), "External mode: STANDBY -> RUNNING");
+            if (fresh) {
+              RCLCPP_INFO(get_logger(), "External mode: STANDBY -> RUNNING, holding %.3f N.m until the first command",
+                          ext_torque_cmd_);
+            } else {
+              RCLCPP_WARN(get_logger(), "External mode: STANDBY -> RUNNING with no recent motor feedback: 0 N.m "
+                          "until the first command");
+            }
           } else if (ext_mode_state_ == ExternalModeState::RUNNING && !msg->data) {
             ext_fall_back_to_standby();
             RCLCPP_INFO(get_logger(), "External mode: RUNNING -> STANDBY, holding %s",
@@ -326,8 +352,7 @@ class AkMotorCableControlNode : public rclcpp::Node {
           resp->message = "Auto zero started";
           RCLCPP_INFO(get_logger(),
                       "Auto zero started: retract %.2f rad/s, stall torque cap %.3f N.m (%.1f N on cable)",
-                      homing_speed_, homing_kd_ * homing_speed_,
-                      homing_kd_ * homing_speed_ / drum_radius_);
+                      homing_speed_, homing_cap(), homing_cap() / drum_radius_);
         });
 
     using namespace std::chrono_literals;
@@ -494,8 +519,12 @@ class AkMotorCableControlNode : public rclcpp::Node {
       cmd = current_cmd_;
     }
 
+    // Everything above is in true N.m; the motor's torque field is not (see torque_scale).
+    cmd.torque_ff *= torque_scale_;
     can_socket_->write(codec_->encode(cmd));
   }
+
+  double homing_cap() const { return homing_kd_ * homing_speed_ / torque_scale_; }  // true N.m
 
   // Called after the encoder itself is zeroed: every software reference is relative
   // to the old encoder frame, so the homed zero is lost too.
@@ -763,8 +792,12 @@ class AkMotorCableControlNode : public rclcpp::Node {
       auto state_opt = codec_->decode(*frame_opt);
       if (!state_opt) { continue; }
 
-      const MotorState& s = *state_opt;
+      MotorState s = *state_opt;
+      s.torque /= torque_scale_;  // motor units -> true N.m, for every consumer below
       const auto stamp = now();
+      last_meas_torque_ = s.torque;
+      last_meas_time_   = stamp;
+      has_meas_torque_  = true;
 
       sensor_msgs::msg::JointState js;
       js.header.stamp = stamp;
@@ -886,6 +919,12 @@ class AkMotorCableControlNode : public rclcpp::Node {
   double            torque_limit_lower_{-1.5};   // N.m
   double            ext_cmd_timeout_ms_{100.0};
   rclcpp::Time      last_ext_cmd_time_{0, 0, RCL_ROS_TIME};
+
+  // Torque calibration and the last measured torque (true N.m), for the bumpless RUNNING start
+  double            torque_scale_{1.0};          // MIT torque units per true N.m
+  double            last_meas_torque_{0.0};      // N.m
+  rclcpp::Time      last_meas_time_{0, 0, RCL_ROS_TIME};
+  bool              has_meas_torque_{false};
 
   // Cable length tracking
   double            drum_radius_{0.0175};         // m

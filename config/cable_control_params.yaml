@@ -32,14 +32,24 @@ ak_motor_cable_control_node:
     # RUNNING with no ~/ext_torque_cmd for this long -> STANDBY (position hold if homed).
     # External controllers publish at 100 Hz, so this is ~10 missed commands.
     ext_cmd_timeout_ms: 100.0
+    # MIT torque calibration: motor torque units per true N.m. Every N.m in this node (ext_torque_cmd, ~/command
+    # effort, joint_state effort, torque limits, homing thresholds) is true N.m; only the CAN frame's torque field
+    # is scaled (sent x torque_scale, received / torque_scale). kp / kd are NOT scaled: they act inside the motor, in
+    # its own units, so their true effect is gain / torque_scale.
+    # EVERY MOTOR NEEDS ITS OWN VALUE, measured in MIT mode: the firmware's current-to-torque constant is not the
+    # real one. This AK40-10 (slung X650 winch): 0.723 +- 0.015 (2026-12-01, external-mode breakaway midpoints at
+    # 493 / 643 / 993 g, slope against m g r; it gives 1.38 N.m per commanded N.m). Swapping the motor -> re-measure
+    # (ak_motor_calibration/winch_tests_20261201/README.md) before any torque-mode use.
+    torque_scale: 0.723
     # Cable drum geometry
     drum_radius: 0.036           # m (36 mm)
     # Auto zero (~/auto_zero): retract until the cable stopper hits the housing.
-    # Run with no payload. Stall torque cap = homing_kd * homing_speed
-    # = 0.175 N.m ~ 4.9 N (~500 g) on the cable.
+    # Run with no payload. Stall torque cap = homing_kd * homing_speed / torque_scale
+    # = 0.175 / 0.723 = 0.242 N.m ~ 6.7 N (~690 g) on the cable: the motor's kd acts in its own units.
+    # (Was documented as 0.175 N.m / 500 g before the torque calibration; the behaviour is unchanged.)
     homing_speed:          1.0     # rad/s retract command (~36 mm/s; ~20 mm/s actual vs friction)
     homing_kd:             0.175   # N.m.s/rad
-    homing_contact_torque: 0.125   # N.m measured torque => contact (must be < kd * speed)
+    homing_contact_torque: 0.173   # N.m (true) measured torque => contact (must be < the cap); = the old 0.125 motor units
     homing_stall_speed:    0.2     # rad/s, |vel| below this counts as stalled
     homing_debounce_ms:    100.0   # contact must hold this long
     homing_blanking_ms:    300.0   # ignore breakaway at start
